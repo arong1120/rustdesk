@@ -1,0 +1,169 @@
+name: Build custom RustDesk (Windows x64)
+
+on:
+  workflow_dispatch:
+
+env:
+  RUST_VERSION: "1.75"
+  FLUTTER_VERSION: "3.24.5"
+  LLVM_VERSION: "15.0.6"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+
+    steps:
+      - name: Export Actions cache env
+        uses: actions/github-script@v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # 把你的自建服务器、公钥和中继服务器写进源码默认值。
+      - name: Apply custom client settings
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('libs/hbb_common/src/config.rs')
+          s = p.read_text(encoding='utf-8')
+
+          host = 'rd.speedtest.816847.xyz'
+          key = 'VJs++p0gkzSTtnCfUTaX0O5O+wvKEtOIpyOfHFf7jYA='
+
+          old_rendezvous = 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];'
+          new_rendezvous = 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rd.speedtest.816847.xyz"];'
+
+          old_key = 'pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";'
+          new_key = 'pub const RS_PUB_KEY: &str = "VJs++p0gkzSTtnCfUTaX0O5O+wvKEtOIpyOfHFf7jYA=";'
+
+          old_defaults = '    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();'
+          new_defaults = '''    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new({
+              let mut settings = HashMap::new();
+              settings.insert(
+                  "custom-rendezvous-server".to_owned(),
+                  "rd.speedtest.816847.xyz".to_owned(),
+              );
+              settings.insert(
+                  "relay-server".to_owned(),
+                  "rd.speedtest.816847.xyz".to_owned(),
+              );
+              settings
+          });'''
+
+          for old, label in ((old_rendezvous, 'RENDEZVOUS_SERVERS'),
+                             (old_key, 'RS_PUB_KEY'),
+                             (old_defaults, 'DEFAULT_SETTINGS')):
+              if old not in s:
+                  raise SystemExit(f'Cannot find source pattern for {label}')
+
+          s = s.replace(old_rendezvous, new_rendezvous)
+          s = s.replace(old_key, new_key)
+          s = s.replace(old_defaults, new_defaults)
+          p.write_text(s, encoding='utf-8')
+          print('Custom settings applied:', host)
+          PY
+
+      - name: Verify applied settings
+        shell: bash
+        run: grep -n -e 'rd.speedtest.816847.xyz' -e 'RS_PUB_KEY' libs/hbb_common/src/config.rs
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+          cache: true
+
+      - name: Patch Flutter engine to RustDesk custom build
+        shell: bash
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          FLUTTER_ROOT="$(dirname "$(dirname "$(which flutter)")")"
+          curl -fL -o windows-x64-release.zip \
+            https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip
+          mkdir -p windows-x64-release
+          unzip -q -o windows-x64-release.zip -d windows-x64-release
+          cp -rf windows-x64-release/* "$FLUTTER_ROOT/bin/cache/artifacts/engine/windows-x64-release/"
+
+      - name: Install bridge codegen
+        shell: bash
+        run: |
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features "uuid" --locked
+          cd flutter && flutter pub get
+
+      - name: Generate flutter-rust bridge
+        shell: bash
+        run: |
+          "$HOME/.cargo/bin/flutter_rust_bridge_codegen" \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          "$VCPKG_ROOT/vcpkg" install \
+            --triplet x64-windows-static \
+            --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build RustDesk Windows x64
+        shell: bash
+        run: |
+          python3 ./build.py --flutter --skip-portable-pack
+
+      - name: Package portable app
+        shell: bash
+        run: |
+          cd flutter/build/windows/x64/runner/Release
+          7z a -tzip "$GITHUB_WORKSPACE/rustdesk-custom-windows-x64.zip" .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-custom-windows-x64
+          path: rustdesk-custom-windows-x64.zip
+          if-no-files-found: error
