@@ -1,4 +1,4 @@
-name: Build custom RustDesk (Windows x64)
+name: Build custom RustDesk (Windows x64) - portable exe + MSI
 
 on:
   workflow_dispatch:
@@ -10,6 +10,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
+  VERSION: "1.5.3"
 
 jobs:
   build:
@@ -41,9 +42,6 @@ jobs:
           p = Path('libs/hbb_common/src/config.rs')
           s = p.read_text(encoding='utf-8')
 
-          host = 'rd.speedtest.816847.xyz'
-          key = 'VJs++p0gkzSTtnCfUTaX0O5O+wvKEtOIpyOfHFf7jYA='
-
           old_rendezvous = 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];'
           new_rendezvous = 'pub const RENDEZVOUS_SERVERS: &[&str] = &["rd.speedtest.816847.xyz"];'
 
@@ -74,7 +72,7 @@ jobs:
           s = s.replace(old_key, new_key)
           s = s.replace(old_defaults, new_defaults)
           p.write_text(s, encoding='utf-8')
-          print('Custom settings applied:', host)
+          print('Custom settings applied: rd.speedtest.816847.xyz')
           PY
 
       - name: Verify applied settings
@@ -154,16 +152,85 @@ jobs:
         shell: bash
         run: |
           python3 ./build.py --flutter --skip-portable-pack
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+          ls -lh ./rustdesk
 
-      - name: Package portable app
+      # 虚拟显示器与打印机重定向组件为官方打包的可选内容，失败也不影响主流程。
+      - name: Download optional components (virtual display / printer driver)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          try {
+            Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+            Expand-Archive usbmmidd_v2.zip -DestinationPath .
+            Remove-Item -Path usbmmidd_v2\Win32 -Recurse -ErrorAction SilentlyContinue
+            Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -ErrorAction SilentlyContinue
+            mv -Force .\usbmmidd_v2 ./rustdesk
+          } catch { Write-Host "virtual display skipped: $_" }
+          try {
+            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
+            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
+            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/sha256sums -OutFile sha256sums
+            Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
+            mkdir -p ./rustdesk/drivers
+            mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+            mv -Force .\printer_driver_adapter.dll ./rustdesk
+          } catch { Write-Host "printer driver skipped: $_" }
+
+      - name: Find Runner.res
+        shell: bash
+        continue-on-error: true
+        run: |
+          runner_res=$(find . -name "Runner.res" | head -n 1)
+          if [ -n "$runner_res" ]; then
+            cp "$runner_res" ./libs/portable/Runner.res
+            echo "Runner.res: $runner_res"
+          else
+            echo "Runner.res: not found, skipping"
+          fi
+
+      # 单文件绿色版：所有依赖压缩进一个 exe，双击即用，无需安装。
+      - name: Build single-file portable EXE
         shell: bash
         run: |
-          cd flutter/build/windows/x64/runner/Release
-          7z a -tzip "$GITHUB_WORKSPACE/rustdesk-custom-windows-x64.zip" .
+          sed -i '/dpiAware/d' res/manifest.xml
+          mkdir -p ./SignOutput
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk-custom-${VERSION}-x64.exe"
+          ls -lh ./SignOutput
 
-      - name: Upload artifact
+      # MSI 标准安装包：支持安装到 Program Files、开始菜单快捷方式与卸载。
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x86
+
+      - name: Build MSI installer
+        shell: powershell
+        run: |
+          pushd ./res/msi
+          python preprocess.py --arp -d ../../rustdesk
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+          if ($null -eq $msi) { throw "MSI not found" }
+          popd
+          mv $msi.FullName "./SignOutput/rustdesk-custom-$env:VERSION-x64.msi"
+          Get-ChildItem ./SignOutput | Select-Object Name,Length
+
+      - name: Upload single-file portable EXE
         uses: actions/upload-artifact@v4
         with:
-          name: rustdesk-custom-windows-x64
-          path: rustdesk-custom-windows-x64.zip
+          name: rustdesk-custom-windows-x64-portable-exe
+          path: ./SignOutput/rustdesk-custom-*.exe
+          if-no-files-found: error
+
+      - name: Upload MSI installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-custom-windows-x64-msi
+          path: ./SignOutput/rustdesk-custom-*.msi
           if-no-files-found: error
